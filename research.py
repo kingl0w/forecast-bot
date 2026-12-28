@@ -17,7 +17,7 @@ Environment variables (all optional except the API key):
   ANTHROPIC_API_KEY        required
   RESEARCH_MODEL           default "claude-sonnet-5-6"
   RESEARCH_MAX_SEARCHES    web searches allowed per report, default 4
-  RESEARCH_MAX_TOKENS      output cap per API call, default 2000
+  RESEARCH_MAX_TOKENS      output cap per API call (thinking included), default 6000
   RESEARCH_BUDGET_USD      stop researching after this much spend in one run, default 5
 """
 
@@ -46,6 +46,17 @@ PRICES_PER_MTOK: dict[str, tuple[float, float]] = {
     "claude-haiku-5-5": (0.10, 0.50),
 }
 UNKNOWN_MODEL_PRICE = (8.0, 40.0)  # assume the most expensive when unsure
+# The API caches search results on its own while a report is being researched, so
+# most input tokens on a multi-search report are cache writes and cache reads, which
+# are billed at a multiple of the input price. Same source as the price table.
+CACHE_WRITE_MULTIPLIER = 1.25  # 5-minute cache
+CACHE_READ_MULTIPLIER: dict[str, float] = {
+    "claude-fable-5-2": 0.025,
+    "claude-opus-5-6": 0.05,
+    "claude-sonnet-5-6": 0.05,
+    "claude-haiku-5-5": 0.1,
+}
+UNKNOWN_CACHE_READ_MULTIPLIER = 0.1  # the highest listed, to stay on the safe side
 USD_PER_SEARCH = 0.01  # $10 per 1,000 searches
 
 RETRYABLE_STATUS = {408, 409, 429, 500, 502, 503, 504, 529}
@@ -75,19 +86,30 @@ def _env_float(name: str, default: float) -> float:
 
 @dataclass
 class Usage:
-    input_tokens: int = 0
+    input_tokens: int = 0  # billed at the full input price
     output_tokens: int = 0
     searches: int = 0
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
+
+    @property
+    def total_input_tokens(self) -> int:
+        return self.input_tokens + self.cache_write_tokens + self.cache_read_tokens
 
     def add(self, other: "Usage") -> None:
         self.input_tokens += other.input_tokens
         self.output_tokens += other.output_tokens
         self.searches += other.searches
+        self.cache_write_tokens += other.cache_write_tokens
+        self.cache_read_tokens += other.cache_read_tokens
 
     def cost_usd(self, model: str) -> float:
         price_in, price_out = PRICES_PER_MTOK.get(model, UNKNOWN_MODEL_PRICE)
+        read_multiplier = CACHE_READ_MULTIPLIER.get(model, UNKNOWN_CACHE_READ_MULTIPLIER)
         return (
             self.input_tokens / 1_000_000 * price_in
+            + self.cache_write_tokens / 1_000_000 * price_in * CACHE_WRITE_MULTIPLIER
+            + self.cache_read_tokens / 1_000_000 * price_in * read_multiplier
             + self.output_tokens / 1_000_000 * price_out
             + self.searches * USD_PER_SEARCH
         )
@@ -95,18 +117,16 @@ class Usage:
     @classmethod
     def from_api(cls, usage: dict | None) -> "Usage":
         usage = usage or {}
-        # Cached tokens are billed at different rates; counting them at the full
-        # input price overstates cost slightly, which is the safe direction.
-        input_tokens = (
-            int(usage.get("input_tokens") or 0)
-            + int(usage.get("cache_creation_input_tokens") or 0)
-            + int(usage.get("cache_read_input_tokens") or 0)
-        )
+        # Cached tokens are kept apart because they are billed at their own rates.
+        # Counting them at the full input price overstated research cost several
+        # times over, which made the run budget stop research early.
         server_tools = usage.get("server_tool_use") or {}
         return cls(
-            input_tokens=input_tokens,
+            input_tokens=int(usage.get("input_tokens") or 0),
             output_tokens=int(usage.get("output_tokens") or 0),
             searches=int(server_tools.get("web_search_requests") or 0),
+            cache_write_tokens=int(usage.get("cache_creation_input_tokens") or 0),
+            cache_read_tokens=int(usage.get("cache_read_input_tokens") or 0),
         )
 
 
@@ -128,7 +148,8 @@ class UsageLedger:
     def summary(self) -> str:
         return (
             f"Research usage this run: {self.reports} reports, {self.calls} API calls, "
-            f"{self.total.searches} searches, {self.total.input_tokens:,} input tokens, "
+            f"{self.total.searches} searches, {self.total.total_input_tokens:,} input tokens "
+            f"({self.total.cache_read_tokens:,} read from cache), "
             f"{self.total.output_tokens:,} output tokens, "
             f"about ${self.cost_usd:.2f}"
             + (
@@ -310,6 +331,13 @@ async def ask_with_search(
         text_parts.append(text)
         sources.extend(cited)
 
+        if data.get("stop_reason") == "max_tokens":
+            # The cap covers the model's thinking as well as the report, so a report
+            # that hits it is cut short. Raise RESEARCH_MAX_TOKENS if this shows up.
+            logger.warning(
+                f"A research report hit the {max_tokens}-token output cap and was cut short."
+            )
+
         if data.get("stop_reason") == "pause_turn":
             # A long search turn was paused. Send the assistant's partial turn back
             # unchanged and the API carries on from where it stopped.
@@ -360,7 +388,7 @@ async def research_question(
 
     model = os.getenv("RESEARCH_MODEL") or "claude-sonnet-5-6"
     max_searches = _env_int("RESEARCH_MAX_SEARCHES", 4)
-    max_tokens = _env_int("RESEARCH_MAX_TOKENS", 2000)
+    max_tokens = _env_int("RESEARCH_MAX_TOKENS", 6000)
 
     angles = [
         ("Outside view (history and base rates)", OUTSIDE_VIEW_INSTRUCTIONS),
@@ -399,7 +427,7 @@ async def research_question(
             sections.append(f"## {title}\n{text}")
             logger.info(
                 f"Research '{title}': {usage.searches} searches, "
-                f"{usage.input_tokens:,} in / {usage.output_tokens:,} out, "
+                f"{usage.total_input_tokens:,} in / {usage.output_tokens:,} out, "
                 f"about ${usage.cost_usd(model):.3f}"
             )
     finally:

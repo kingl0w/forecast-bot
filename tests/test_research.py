@@ -191,8 +191,17 @@ class CostTests(unittest.TestCase):
                 "server_tool_use": {"web_search_requests": 3},
             }
         )
-        self.assertEqual((usage.input_tokens, usage.output_tokens, usage.searches), (16, 7, 3))
+        self.assertEqual((usage.input_tokens, usage.output_tokens, usage.searches), (10, 7, 3))
+        self.assertEqual((usage.cache_read_tokens, usage.cache_write_tokens), (5, 1))
+        self.assertEqual(usage.total_input_tokens, 16)
         self.assertEqual(research.Usage.from_api(None).input_tokens, 0)
+
+    def test_cached_tokens_are_priced_at_cache_rates(self):
+        usage = research.Usage(cache_write_tokens=1_000_000, cache_read_tokens=1_000_000)
+        # Sonnet input is $2 per million: writes cost 1.25x, reads 0.05x.
+        self.assertAlmostEqual(usage.cost_usd("claude-sonnet-5-6"), 2.50 + 0.10)
+        # Unknown models: $8 input, reads at the highest listed rate (0.1x).
+        self.assertAlmostEqual(usage.cost_usd("mystery"), 10.0 + 0.8)
 
 
 if __name__ == "__main__":

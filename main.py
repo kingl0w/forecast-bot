@@ -146,9 +146,10 @@ class SpringTemplateBot2027(ForecastBot):
         index = type(self)._forecaster_calls % len(models)
         type(self)._forecaster_calls += 1
         base = self.get_llm("default", "llm")
+        # No temperature: these models only accept the default, so setting one
+        # has no effect.
         return GeneralLlm(
             model=models[index],
-            temperature=base.litellm_kwargs.get("temperature", 0.3),
             timeout=base.litellm_kwargs.get("timeout", 160),
             allowed_tries=getattr(base, "allowed_tries", 2),
         )
@@ -754,11 +755,10 @@ if __name__ == "__main__":
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
         llms={
-            # "default" sets the temperature and timeout for forecasts. The models
+            # "default" sets the timeout and retries for forecasts. The models
             # that actually forecast are listed in _forecaster_models above.
             "default": GeneralLlm(
                 model="anthropic/claude-sonnet-5-6",
-                temperature=0.3,
                 timeout=160,
                 allowed_tries=2,
             ),
@@ -782,9 +782,12 @@ if __name__ == "__main__":
     # summary printers below.
     client = MetaculusClient()
     if run_mode == "tournament":
+        # Named outright because forecasting-tools 0.3.8 still has
+        # CURRENT_AI_COMPETITION_ID set to the Fall 2026 tournament. Change this
+        # line at the start of each season.
         seasonal_tournament_reports = asyncio.run(
             template_bot.forecast_on_tournament(
-                client.CURRENT_AI_COMPETITION_ID, return_exceptions=True
+                client.FE_SPRING_2027_ID, return_exceptions=True
             )
         )
         minibench_reports = asyncio.run(

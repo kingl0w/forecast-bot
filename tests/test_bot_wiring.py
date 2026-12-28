@@ -28,7 +28,7 @@ def make_bot():
         publish_reports_to_metaculus=False,
         llms={
             "default": GeneralLlm(
-                model="anthropic/claude-sonnet-5-6", temperature=0.3, timeout=160, allowed_tries=2
+                model="anthropic/claude-sonnet-5-6", timeout=160, allowed_tries=2
             ),
             "summarizer": "anthropic/claude-haiku-5-5",
             "researcher": "claude-web-search",
@@ -58,7 +58,7 @@ class WiringTests(unittest.IsolatedAsyncioTestCase):
     def test_rotated_forecaster_keeps_default_settings(self):
         bot = make_bot()
         llm = bot._next_forecaster()
-        self.assertEqual(llm.litellm_kwargs["temperature"], 0.3)
+        self.assertIsNone(llm.litellm_kwargs.get("temperature"))
         self.assertEqual(llm.litellm_kwargs["timeout"], 160)
 
     async def test_run_research_uses_claude_web_search(self):
