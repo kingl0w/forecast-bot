@@ -41,6 +41,7 @@ from forecasting_tools import (
     structure_output,
 )
 from integrations.keenable_searcher import KeenableSearcher
+from research import log_usage_summary, research_question
 
 dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
@@ -127,6 +128,31 @@ class SpringTemplateBot2027(ForecastBot):
     _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
     _structure_output_validation_samples = 2
 
+    # Forecasts for one question are spread across these models in turn, so the
+    # final answer is an average of different models rather than one model asked
+    # five times. Averaging across models had the clearest measured benefit in
+    # Metaculus's own analysis of past tournaments.
+    _forecaster_models: list[str] = [
+        "anthropic/claude-sonnet-5-6",
+        "anthropic/claude-opus-5-6",
+    ]
+    _forecaster_calls = 0
+
+    def _next_forecaster(self) -> GeneralLlm:
+        """Returns the next forecasting model in the rotation."""
+        models = self._forecaster_models
+        if not models:
+            return self.get_llm("default", "llm")
+        index = type(self)._forecaster_calls % len(models)
+        type(self)._forecaster_calls += 1
+        base = self.get_llm("default", "llm")
+        return GeneralLlm(
+            model=models[index],
+            temperature=base.litellm_kwargs.get("temperature", 0.3),
+            timeout=base.litellm_kwargs.get("timeout", 160),
+            allowed_tries=getattr(base, "allowed_tries", 2),
+        )
+
     ##################################### RESEARCH #####################################
 
     async def run_research(self, question: MetaculusQuestion) -> str:
@@ -136,7 +162,16 @@ class SpringTemplateBot2027(ForecastBot):
 
             prompt = self._get_research_prompt(question, researcher)
 
-            if isinstance(researcher, GeneralLlm):
+            if researcher == "claude-web-search":
+                # Two reports per question (history, then current situation), written
+                # by Claude with web search. See research.py.
+                research = await research_question(
+                    question.question_text,
+                    question.resolution_criteria,
+                    question.fine_print,
+                    question.background_info,
+                )
+            elif isinstance(researcher, GeneralLlm):
                 research = await researcher.invoke(prompt)
             elif (
                 researcher == "asknews/news-summaries"
@@ -238,7 +273,7 @@ class SpringTemplateBot2027(ForecastBot):
         question: BinaryQuestion,
         prompt: str,
     ) -> ReasonedPrediction[float]:
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
+        reasoning = await self._next_forecaster().invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
@@ -320,7 +355,7 @@ class SpringTemplateBot2027(ForecastBot):
             {self._create_resolved_question_parsing_message()}
             """
         )
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
+        reasoning = await self._next_forecaster().invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         predicted_option_list: PredictedOptionList = await structure_output(
             text_to_structure=reasoning,
@@ -403,7 +438,7 @@ class SpringTemplateBot2027(ForecastBot):
         question: NumericQuestion,
         prompt: str,
     ) -> ReasonedPrediction[NumericDistribution]:
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
+        reasoning = await self._next_forecaster().invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
@@ -499,7 +534,7 @@ class SpringTemplateBot2027(ForecastBot):
         question: DateQuestion,
         prompt: str,
     ) -> ReasonedPrediction[NumericDistribution]:
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
+        reasoning = await self._next_forecaster().invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
@@ -719,6 +754,8 @@ if __name__ == "__main__":
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
         llms={
+            # "default" sets the temperature and timeout for forecasts. The models
+            # that actually forecast are listed in _forecaster_models above.
             "default": GeneralLlm(
                 model="anthropic/claude-sonnet-5-6",
                 temperature=0.3,
@@ -726,7 +763,7 @@ if __name__ == "__main__":
                 allowed_tries=2,
             ),
             "summarizer": "anthropic/claude-haiku-5-5",
-            "researcher": "no_research",
+            "researcher": "claude-web-search",
             "parser": "anthropic/claude-haiku-5-5",
         },
     )
@@ -779,6 +816,7 @@ if __name__ == "__main__":
         )
 
     template_bot.log_report_summary(forecast_reports)
+    log_usage_summary()
     print_run_summary_banner(
         forecast_reports,
         will_publish=publish_to_metaculus,
