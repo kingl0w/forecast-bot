@@ -44,3 +44,4 @@ jobs:
           ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
           KEENABLE_API_KEY: ${{ secrets.KEENABLE_API_KEY }}
           RESEARCH_MODEL: ${{ vars.RESEARCH_MODEL }} # optional repository variable; blank uses the default in research.py
+          RESEARCH_SEARCH_TOOL: ${{ vars.RESEARCH_SEARCH_TOOL }} # optional; set to web_search_20250305 to go back to plain search

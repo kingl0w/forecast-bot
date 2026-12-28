@@ -63,6 +63,9 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.env.start()
         for name in ("RESEARCH_BUDGET_USD", "RESEARCH_MODEL", "RESEARCH_MAX_SEARCHES"):
             os.environ.pop(name, None)
+        # These tests cover plain search. SearchToolTests covers the newer tool.
+        os.environ["RESEARCH_SEARCH_TOOL"] = research.BASIC_SEARCH_TOOL
+        research._use_basic_search = False
         # Skip real waiting between retries.
         self.sleep = mock.patch("research.asyncio.sleep", new=mock.AsyncMock())
         self.sleep.start()
@@ -88,7 +91,7 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report.count("https://a.example/x"), 1, "sources are de-duplicated")
         self.assertIn("https://b.example/y", report)
         # The request asks for the web search tool and includes the question.
-        self.assertEqual(seen[0]["tools"][0]["type"], research.WEB_SEARCH_TOOL_TYPE)
+        self.assertEqual(seen[0]["tools"][0]["type"], research.BASIC_SEARCH_TOOL)
         self.assertEqual(seen[0]["tools"][0]["max_uses"], 4)
         self.assertIn("Will X happen?", seen[0]["messages"][0]["content"])
         self.assertIn("Resolves yes if X.", seen[0]["messages"][0]["content"])
@@ -197,6 +200,91 @@ class RequestTests(unittest.IsolatedAsyncioTestCase):
             prompt = payload["messages"][0]["content"]
             self.assertIn("Prefer primary and official sources", prompt)
             self.assertIn("closes to new forecasts on 2027-01-25", prompt)
+
+
+class SearchToolTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        research.LEDGER = research.UsageLedger()
+        research._use_basic_search = False
+        self.env = mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}, clear=False)
+        self.env.start()
+        os.environ.pop("RESEARCH_SEARCH_TOOL", None)
+
+    def tearDown(self):
+        self.env.stop()
+        research._use_basic_search = False
+
+    async def test_filtering_search_tool_is_the_default_and_prompt_states_the_limit(self):
+        seen = []
+        client = client_returning(
+            [(200, api_response("outside"), None), (200, api_response("inside"), None)],
+            seen=seen,
+        )
+        await research.research_question("Q?", client=client)
+        for payload in seen:
+            tool = payload["tools"][0]
+            self.assertEqual(tool["type"], "web_search_20260318")
+            self.assertEqual(tool["max_uses"], 4)
+            self.assertIn("at most 4 searches", payload["messages"][0]["content"])
+
+    async def test_env_var_selects_plain_search(self):
+        os.environ["RESEARCH_SEARCH_TOOL"] = "web_search_20250305"
+        seen = []
+        client = client_returning(
+            [(200, api_response("outside"), None), (200, api_response("inside"), None)],
+            seen=seen,
+        )
+        await research.research_question("Q?", client=client)
+        self.assertEqual({p["tools"][0]["type"] for p in seen}, {"web_search_20250305"})
+
+    async def test_falls_back_to_plain_search_when_the_new_tool_is_refused(self):
+        seen = []
+        client = client_returning(
+            [
+                (400, "tool type web_search_20260318 is not supported", None),
+                (200, api_response("outside"), None),
+                (200, api_response("inside"), None),
+            ],
+            seen=seen,
+        )
+        report = await research.research_question("Q?", client=client)
+        self.assertIn("outside", report)
+        self.assertIn("inside", report)
+        self.assertEqual(
+            [p["tools"][0]["type"] for p in seen],
+            ["web_search_20260318", "web_search_20250305", "web_search_20250305"],
+        )
+
+    async def test_paused_turn_continues_in_the_same_container(self):
+        paused = api_response("part one ", stop_reason="pause_turn")
+        paused["container"] = {"id": "container_123"}
+        seen = []
+        client = client_returning(
+            [(200, paused, None), (200, api_response("part two"), None)], seen=seen
+        )
+        text, _, _ = await research.ask_with_search(
+            "p", client=client, api_key="k", model="claude-sonnet-5-6",
+            max_searches=4, max_tokens=100,
+        )
+        self.assertEqual(text, "part one part two")
+        self.assertNotIn("container", seen[0])
+        self.assertEqual(seen[1]["container"], "container_123")
+
+    def test_result_urls_stand_in_when_there_are_no_citations(self):
+        content = [
+            {"type": "web_search_tool_result", "content": [
+                {"type": "web_search_result", "url": "https://a.example/1"},
+                {"type": "web_search_result", "url": "https://b.example/2"},
+            ]},
+            {"type": "code_execution_tool_result", "content": {
+                "type": "code_execution_tool_result_error", "error_code": "unavailable"}},
+            {"type": "text", "text": "report"},
+        ]
+        with self.assertLogs("research", level="WARNING") as logs:
+            text, cited, found = research._collect_text_and_sources(content)
+        self.assertEqual((text, cited), ("report", []))
+        self.assertEqual(found, ["https://a.example/1", "https://b.example/2"])
+        self.assertIn("unavailable", logs.output[0])
 
 
 class CostTests(unittest.TestCase):

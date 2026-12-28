@@ -17,7 +17,11 @@ Environment variables (all optional except the API key):
   ANTHROPIC_API_KEY        required
   RESEARCH_MODEL           default "claude-sonnet-5-6"
   RESEARCH_MAX_SEARCHES    web searches allowed per report, default 4
-  RESEARCH_MAX_TOKENS      output cap per API call (thinking included), default 6000
+  RESEARCH_MAX_TOKENS      output cap per API call (thinking included), default 8000
+  RESEARCH_SEARCH_TOOL     web search tool version, default "web_search_20260318".
+                           That version lets the model filter search results with
+                           code before reading them, which uses fewer tokens. Set
+                           "web_search_20250305" for plain search.
   RESEARCH_BUDGET_USD      stop researching after this much spend in one run, default 5
 """
 
@@ -35,7 +39,17 @@ logger = logging.getLogger(__name__)
 
 API_URL = "https://api.anthropic.com/v1/messages"
 API_VERSION = "2023-06-01"
-WEB_SEARCH_TOOL_TYPE = "web_search_20250305"
+BASIC_SEARCH_TOOL = "web_search_20250305"
+DEFAULT_SEARCH_TOOL = "web_search_20260318"
+# Set when the API turns the newer search tool down, so the rest of the run uses
+# plain search without failing first on every report.
+_use_basic_search = False
+
+
+def search_tool_type() -> str:
+    if _use_basic_search:
+        return BASIC_SEARCH_TOOL
+    return os.getenv("RESEARCH_SEARCH_TOOL") or DEFAULT_SEARCH_TOOL
 
 # USD per million tokens (input, output). Update if Anthropic's price list changes.
 # Source: https://platform.claude.com/docs/en/about-claude/pricing
@@ -174,6 +188,8 @@ def log_usage_summary() -> None:
 _SHARED_RULES = """
 Rules:
 - Search the web. Do not rely on memory for anything that could have changed.
+- You may run at most {max_searches} searches in total, however you run them. Plan
+  them before you start. Going over the limit ends your research with an error.
 - Prefer primary and official sources: the agency, dataset, court, company or body
   that publishes the figure or decides the question. Use news summaries and
   aggregator sites to find those sources, and say so when one is all you have.
@@ -213,13 +229,14 @@ def build_prompt(
     background_info: str | None,
     today: str | None = None,
     details: str | None = None,
+    max_searches: int = 4,
 ) -> str:
     today = today or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     return (
         "You are a research assistant to a professional forecaster.\n"
         f"Today is {today}.\n"
         f"{angle_instructions}\n"
-        f"{_SHARED_RULES}\n"
+        f"{_SHARED_RULES.replace('{max_searches}', str(max_searches))}\n"
         f"Question:\n{question_text}\n\n"
         f"Question details:\n{details or '(none given)'}\n\n"
         f"Background:\n{background_info or '(none given)'}\n\n"
@@ -277,25 +294,35 @@ async def _post_with_retries(
     raise ResearchError(f"gave up after {MAX_ATTEMPTS} attempts; last error: {last_error}")
 
 
-def _collect_text_and_sources(content: list[dict]) -> tuple[str, list[str]]:
+def _collect_text_and_sources(
+    content: list[dict],
+) -> tuple[str, list[str], list[str]]:
+    """Returns (text, cited_urls, urls_of_every_search_result)."""
     parts: list[str] = []
     sources: list[str] = []
+    result_urls: list[str] = []
     for block in content or []:
-        block_type = block.get("type")
+        block_type = block.get("type") or ""
         if block_type == "text":
             parts.append(block.get("text") or "")
             for citation in block.get("citations") or []:
                 url = citation.get("url")
                 if url:
                     sources.append(url)
-        elif block_type == "web_search_tool_result":
+        elif block_type.endswith("_tool_result"):
+            # Search results, and the results of the code the model runs to filter
+            # them. An error from either arrives as a dict with an error_code.
             results = block.get("content")
-            if isinstance(results, dict):
-                # An error from the search tool arrives as a dict, not a list.
+            if isinstance(results, dict) and results.get("error_code"):
                 logger.warning(
-                    f"Web search returned an error: {results.get('error_code')}"
+                    f"{block_type} returned an error: {results.get('error_code')}"
                 )
-    return "".join(parts), sources
+            elif block_type == "web_search_tool_result" and isinstance(results, list):
+                for result in results:
+                    url = result.get("url") if isinstance(result, dict) else None
+                    if url:
+                        result_urls.append(url)
+    return "".join(parts), sources, result_urls
 
 
 async def ask_with_search(
@@ -312,9 +339,13 @@ async def ask_with_search(
     usage = Usage()
     text_parts: list[str] = []
     sources: list[str] = []
+    result_urls: list[str] = []
+    container_id: str | None = None
+    global _use_basic_search
 
     for _ in range(MAX_PAUSE_CONTINUATIONS + 1):
-        payload = {
+        tool_type = search_tool_type()
+        payload: dict = {
             "model": model,
             "max_tokens": max_tokens,
             # Turns prompt caching on. With it, the API caches each batch of search
@@ -324,21 +355,42 @@ async def ask_with_search(
             "messages": messages,
             "tools": [
                 {
-                    "type": WEB_SEARCH_TOOL_TYPE,
+                    "type": tool_type,
                     "name": "web_search",
                     "max_uses": max_searches,
                 }
             ],
         }
-        data = await _post_with_retries(client, payload, api_key)
+        if container_id:
+            # Carries on in the same code sandbox after a paused turn.
+            payload["container"] = container_id
+        try:
+            data = await _post_with_retries(client, payload, api_key)
+        except ResearchError as e:
+            if tool_type == BASIC_SEARCH_TOOL or "HTTP 400" not in str(e):
+                raise
+            # The newer search tool was refused. Start this report again with
+            # plain search and keep using it for the rest of the run.
+            logger.warning(
+                f"The API refused search tool {tool_type} ({e}). "
+                f"Using {BASIC_SEARCH_TOOL} for the rest of this run."
+            )
+            _use_basic_search = True
+            messages = [{"role": "user", "content": prompt}]
+            text_parts, sources, result_urls, container_id = [], [], [], None
+            continue
         call_usage = Usage.from_api(data.get("usage"))
         usage.add(call_usage)
         LEDGER.record(model, call_usage)
 
         content = data.get("content") or []
-        text, cited = _collect_text_and_sources(content)
+        text, cited, found = _collect_text_and_sources(content)
         text_parts.append(text)
         sources.extend(cited)
+        result_urls.extend(found)
+        container = data.get("container")
+        if isinstance(container, dict) and container.get("id"):
+            container_id = container["id"]
 
         if data.get("stop_reason") == "max_tokens":
             # The cap covers the model's thinking as well as the report, so a report
@@ -354,7 +406,9 @@ async def ask_with_search(
             continue
         break
 
-    unique_sources = list(dict.fromkeys(sources))
+    # When results are filtered by code the answer may carry no citations. The
+    # pages the searches returned are then the best record of what was read.
+    unique_sources = list(dict.fromkeys(sources or result_urls))
     return "".join(text_parts).strip(), unique_sources, usage
 
 
@@ -398,7 +452,7 @@ async def research_question(
 
     model = os.getenv("RESEARCH_MODEL") or "claude-sonnet-5-6"
     max_searches = _env_int("RESEARCH_MAX_SEARCHES", 4)
-    max_tokens = _env_int("RESEARCH_MAX_TOKENS", 6000)
+    max_tokens = _env_int("RESEARCH_MAX_TOKENS", 8000)
 
     angles = [
         ("Outside view (history and base rates)", OUTSIDE_VIEW_INSTRUCTIONS),
@@ -420,6 +474,7 @@ async def research_question(
                 fine_print,
                 background_info,
                 details=details,
+                max_searches=max_searches,
             )
             try:
                 text, sources, usage = await ask_with_search(
