@@ -718,17 +718,17 @@ if __name__ == "__main__":
         folder_to_save_reports_to=None,
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
-        # llms={
-        #     "default": GeneralLlm(
-        #         model="openrouter/anthropic/claude-opus-5.5",
-        #         temperature=0.3,
-        #         timeout=160,
-        #         allowed_tries=2,
-        #     ),
-        #     "summarizer": "openrouter/anthropic/claude-haiku-5.5",
-        #     "researcher": "asknews/news-summaries",
-        #     "parser": "openrouter/anthropic/claude-haiku-5.5",
-        # },
+        llms={
+            "default": GeneralLlm(
+                model="anthropic/claude-sonnet-5-6",
+                temperature=0.3,
+                timeout=160,
+                allowed_tries=2,
+            ),
+            "summarizer": "anthropic/claude-haiku-5-5",
+            "researcher": "no_research",
+            "parser": "anthropic/claude-haiku-5-5",
+        },
     )
 
     # Per-mode tournament URL shown in the summary banner footer. These
