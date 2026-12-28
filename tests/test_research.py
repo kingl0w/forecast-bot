@@ -173,6 +173,32 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("sk-secret-value", "\n".join(logs.output))
 
 
+class RequestTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        research.LEDGER = research.UsageLedger()
+        self.env = mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}, clear=False)
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+
+    async def test_requests_turn_on_caching_and_carry_the_question_details(self):
+        seen = []
+        client = client_returning(
+            [(200, api_response("outside"), None), (200, api_response("inside"), None)],
+            seen=seen,
+        )
+        await research.research_question(
+            "Q?", details="This question closes to new forecasts on 2027-01-25.", client=client
+        )
+        self.assertEqual(len(seen), 2)
+        for payload in seen:
+            self.assertEqual(payload["cache_control"], {"type": "ephemeral"})
+            prompt = payload["messages"][0]["content"]
+            self.assertIn("Prefer primary and official sources", prompt)
+            self.assertIn("closes to new forecasts on 2027-01-25", prompt)
+
+
 class CostTests(unittest.TestCase):
     def test_cost_math(self):
         usage = research.Usage(input_tokens=1_000_000, output_tokens=100_000, searches=5)

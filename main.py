@@ -123,7 +123,7 @@ class SpringTemplateBot2027(ForecastBot):
     """
 
     _max_concurrent_questions = (
-        1  # Set this to whatever works for your search-provider/ai-model rate limits
+        3  # Set this to whatever works for your search-provider/ai-model rate limits
     )
     _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
     _structure_output_validation_samples = 2
@@ -136,15 +136,22 @@ class SpringTemplateBot2027(ForecastBot):
         "anthropic/claude-sonnet-5-6",
         "anthropic/claude-opus-5-6",
     ]
-    _forecaster_calls = 0
 
-    def _next_forecaster(self) -> GeneralLlm:
-        """Returns the next forecasting model in the rotation."""
+    def _next_forecaster(self, question: MetaculusQuestion) -> GeneralLlm:
+        """
+        Returns the next forecasting model in the rotation for this question.
+        The count is kept per question, so every question gets the same mix of
+        models even when several questions are being forecast at once.
+        """
         models = self._forecaster_models
         if not models:
             return self.get_llm("default", "llm")
-        index = type(self)._forecaster_calls % len(models)
-        type(self)._forecaster_calls += 1
+        calls: dict = self.__dict__.setdefault("_forecaster_calls_by_question", {})
+        key = getattr(question, "id_of_question", None) or getattr(
+            question, "page_url", None
+        )
+        index = calls.get(key, 0) % len(models)
+        calls[key] = calls.get(key, 0) + 1
         base = self.get_llm("default", "llm")
         # No temperature: these models only accept the default, so setting one
         # has no effect.
@@ -171,6 +178,7 @@ class SpringTemplateBot2027(ForecastBot):
                     question.resolution_criteria,
                     question.fine_print,
                     question.background_info,
+                    details=self._research_details(question),
                 )
             elif isinstance(researcher, GeneralLlm):
                 research = await researcher.invoke(prompt)
@@ -201,6 +209,51 @@ class SpringTemplateBot2027(ForecastBot):
                 research = await self.get_llm("researcher", "llm").invoke(prompt)
             logger.info(f"Found Research for URL {question.page_url}:\n{research}")
             return research
+
+    @staticmethod
+    def _timing_note(question: MetaculusQuestion) -> str:
+        """One line giving when the question opened, closes and resolves."""
+
+        def fmt(value: object) -> str | None:
+            if isinstance(value, datetime):
+                return value.strftime("%Y-%m-%d %H:%M UTC")
+            return None
+
+        parts = []
+        opened = fmt(getattr(question, "open_time", None))
+        closes = fmt(getattr(question, "close_time", None))
+        resolves = fmt(getattr(question, "scheduled_resolution_time", None))
+        if opened:
+            parts.append(f"opened for forecasts on {opened}")
+        if closes:
+            parts.append(f"closes to new forecasts on {closes}")
+        if resolves:
+            parts.append(f"is scheduled to resolve on {resolves}")
+        if not parts:
+            return ""
+        return "This question " + ", ".join(parts) + "."
+
+    def _research_details(self, question: MetaculusQuestion) -> str:
+        """
+        Facts about the question that the researcher needs but that are not in
+        its text: its dates, its page, and its options or range.
+        """
+        lines = [self._timing_note(question)]
+        url = getattr(question, "page_url", None)
+        if isinstance(url, str) and url:
+            lines.append(f"Question page: {url}")
+        part = getattr(question, "group_question_option", None)
+        if isinstance(part, str) and part:
+            lines.append(f"This is one part of a group of questions. This part is: {part}")
+        if isinstance(question, MultipleChoiceQuestion):
+            lines.append(f"The options are: {question.options}")
+        elif isinstance(question, (NumericQuestion, DateQuestion)):
+            upper, lower = self._create_upper_and_lower_bound_messages(question)
+            lines.extend([lower, upper])
+            unit = getattr(question, "unit_of_measure", None)
+            if isinstance(unit, str) and unit:
+                lines.append(f"Units for the answer: {unit}")
+        return "\n".join(line for line in lines if line)
 
     @staticmethod
     def _get_research_prompt(
@@ -253,6 +306,7 @@ class SpringTemplateBot2027(ForecastBot):
             {research}
 
             Today is {datetime.now().strftime("%Y-%m-%d")}.
+            {self._timing_note(question)}
 
             Before answering you write:
             (a) The time left until the outcome to the question is known.
@@ -274,7 +328,7 @@ class SpringTemplateBot2027(ForecastBot):
         question: BinaryQuestion,
         prompt: str,
     ) -> ReasonedPrediction[float]:
-        reasoning = await self._next_forecaster().invoke(prompt)
+        reasoning = await self._next_forecaster(question).invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
@@ -323,6 +377,7 @@ class SpringTemplateBot2027(ForecastBot):
             {research}
 
             Today is {datetime.now().strftime("%Y-%m-%d")}.
+            {self._timing_note(question)}
 
             Before answering you write:
             (a) The time left until the outcome to the question is known.
@@ -356,7 +411,7 @@ class SpringTemplateBot2027(ForecastBot):
             {self._create_resolved_question_parsing_message()}
             """
         )
-        reasoning = await self._next_forecaster().invoke(prompt)
+        reasoning = await self._next_forecaster(question).invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         predicted_option_list: PredictedOptionList = await structure_output(
             text_to_structure=reasoning,
@@ -401,6 +456,7 @@ class SpringTemplateBot2027(ForecastBot):
             {research}
 
             Today is {datetime.now().strftime("%Y-%m-%d")}.
+            {self._timing_note(question)}
 
             {lower_bound_message}
             {upper_bound_message}
@@ -420,15 +476,20 @@ class SpringTemplateBot2027(ForecastBot):
 
             {self._get_conditional_disclaimer_if_necessary(question)}
             You remind yourself that good forecasters are humble and set wide 90/10 confidence intervals to account for unknown unknowns.
+            Percentiles 1, 5, 95 and 99 are your tails. Put them where an outcome would truly surprise you. They decide how much probability lands outside the question creator's range, so if you think an outcome beyond an open bound is very unlikely (or very likely), your tail percentiles must say so.
 
             The last thing you write is your final answer as:
             "
-            Percentile 10: XX (lowest number value)
+            Percentile 1: XX (lowest number value)
+            Percentile 5: XX
+            Percentile 10: XX
             Percentile 20: XX
             Percentile 40: XX
             Percentile 60: XX
             Percentile 80: XX
-            Percentile 90: XX (highest number value)
+            Percentile 90: XX
+            Percentile 95: XX
+            Percentile 99: XX (highest number value)
             "
             """
         )
@@ -439,7 +500,7 @@ class SpringTemplateBot2027(ForecastBot):
         question: NumericQuestion,
         prompt: str,
     ) -> ReasonedPrediction[NumericDistribution]:
-        reasoning = await self._next_forecaster().invoke(prompt)
+        reasoning = await self._next_forecaster(question).invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
@@ -495,6 +556,7 @@ class SpringTemplateBot2027(ForecastBot):
             {research}
 
             Today is {datetime.now().strftime("%Y-%m-%d")}.
+            {self._timing_note(question)}
 
             {lower_bound_message}
             {upper_bound_message}
@@ -503,7 +565,7 @@ class SpringTemplateBot2027(ForecastBot):
             - This is a date question, and as such, the answer must be expressed in terms of dates.
             - The dates must be written in the format of YYYY-MM-DD. If hours matter, please append the date with the hour in UTC and military time: YYYY-MM-DDTHH:MM:SSZ. No other formatting is allowed.
             - Always start with a lower date chronologically and then increase from there.
-            - Do NOT forget this. The dates must be written in chronological order starting at the earliest time at percentile 10 and increasing from there.
+            - Do NOT forget this. The dates must be written in chronological order starting at the earliest time at percentile 1 and increasing from there.
 
             Before answering you write:
             (a) The time left until the outcome to the question is known.
@@ -515,15 +577,20 @@ class SpringTemplateBot2027(ForecastBot):
 
             {self._get_conditional_disclaimer_if_necessary(question)}
             You remind yourself that good forecasters are humble and set wide 90/10 confidence intervals to account for unknown unknowns.
+            Percentiles 1, 5, 95 and 99 are your tails. Put them where an outcome would truly surprise you. They decide how much probability lands outside the question creator's range, so if you think an outcome beyond an open bound is very unlikely (or very likely), your tail percentiles must say so.
 
             The last thing you write is your final answer as:
             "
-            Percentile 10: YYYY-MM-DD (oldest date)
+            Percentile 1: YYYY-MM-DD (oldest date)
+            Percentile 5: YYYY-MM-DD
+            Percentile 10: YYYY-MM-DD
             Percentile 20: YYYY-MM-DD
             Percentile 40: YYYY-MM-DD
             Percentile 60: YYYY-MM-DD
             Percentile 80: YYYY-MM-DD
-            Percentile 90: YYYY-MM-DD (newest date)
+            Percentile 90: YYYY-MM-DD
+            Percentile 95: YYYY-MM-DD
+            Percentile 99: YYYY-MM-DD (newest date)
             "
             """
         )
@@ -535,7 +602,7 @@ class SpringTemplateBot2027(ForecastBot):
         question: DateQuestion,
         prompt: str,
     ) -> ReasonedPrediction[NumericDistribution]:
-        reasoning = await self._next_forecaster().invoke(prompt)
+        reasoning = await self._next_forecaster(question).invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
